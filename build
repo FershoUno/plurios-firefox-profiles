@@ -1,4 +1,179 @@
 #!/bin/bash
+# Wrapper de construcción en contenedor para plurios-firefox-profiles.
+# Preserva el proceso original: cuando se ejecuta dentro del contenedor
+# (BUILD_IN_CONTAINER=1 o --in-container) continúa con la lógica original.
+
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+IMAGE_NAME="plurios-firefox-profiles-builder"
+IMAGE_TAG="ubuntu-24.04"
+CONTAINER_NAME=""
+ENGINE=""
+REQUESTED_ENGINE=""
+IN_CONTAINER="${BUILD_IN_CONTAINER:-0}"
+
+usage() {
+  cat <<'EOF'
+Uso: ./build [--engine docker|podman] [--help]
+
+Construye el paquete .deb de plurios-firefox-profiles.
+Por defecto detecta automáticamente Docker o Podman y ejecuta la
+construcción dentro de un contenedor Ubuntu 24.04. El .deb resultante
+se deja en el directorio raíz del repositorio.
+
+Opciones:
+  --engine <docker|podman>  Fuerza el motor de contenedores.
+  --in-container            Ejecuta el proceso original dentro del contenedor (uso interno).
+  -h, --help                Muestra esta ayuda.
+EOF
+}
+
+log() { printf '%s\n' "$*" >&2; }
+die() { log "Error: $*"; exit 1; }
+
+cleanup() {
+  local status=$?
+  if [[ -n "${CONTAINER_NAME:-}" && -n "${ENGINE:-}" ]]; then
+    "$ENGINE" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  fi
+  exit "$status"
+}
+
+engine_works() {
+  local cmd="$1"
+  command -v "$cmd" >/dev/null 2>&1 || return 1
+  "$cmd" info >/dev/null 2>&1
+}
+
+detect_engine() {
+  local candidate
+  if [[ -n "$REQUESTED_ENGINE" ]]; then
+    engine_works "$REQUESTED_ENGINE" || die "El motor '$REQUESTED_ENGINE' no está disponible o no funciona sin privilegios."
+    ENGINE="$REQUESTED_ENGINE"
+    return
+  fi
+  for candidate in docker podman; do
+    if engine_works "$candidate"; then
+      ENGINE="$candidate"
+      return
+    fi
+  done
+  die "No se encontró Docker ni Podman funcional. Instala Docker o Podman y asegúrate de poder ejecutarlo sin sudo (daemon activo / rootless configurado)."
+}
+
+image_exists() {
+  "$ENGINE" image inspect "${IMAGE_NAME}:${IMAGE_TAG}" >/dev/null 2>&1
+}
+
+build_image() {
+  log "==> Construyendo imagen ${IMAGE_NAME}:${IMAGE_TAG} con ${ENGINE}..."
+  "$ENGINE" build -t "${IMAGE_NAME}:${IMAGE_TAG}" -f "$SCRIPT_DIR/Dockerfile" "$SCRIPT_DIR"
+}
+
+run_in_container() {
+  local uid gid output_mount
+  local -a run_args
+  uid="$(id -u)"
+  gid="$(id -g)"
+  CONTAINER_NAME="plurios-firefox-profiles-build-$$-$(date +%s)"
+  trap cleanup EXIT INT TERM
+
+  output_mount="$SCRIPT_DIR"
+  run_args=(
+    run
+    --name "$CONTAINER_NAME"
+    --rm
+    --user "${uid}:${gid}"
+    -e BUILD_IN_CONTAINER=1
+    -e HOME=/tmp
+    -v "$SCRIPT_DIR:/src:ro"
+    -w /tmp
+  )
+
+  # Montaje de salida (raíz del repo en el host). SELinux puede requerir :Z.
+  local out_mount="${output_mount}:/output"
+  if command -v getenforce >/dev/null 2>&1 && [[ "$(getenforce 2>/dev/null || true)" == "Enforcing" ]]; then
+    if [[ "$ENGINE" == "podman" ]]; then
+      out_mount="${output_mount}:/output:Z"
+    else
+      out_mount="${output_mount}:/output:z"
+    fi
+  fi
+  run_args+=(-v "$out_mount")
+
+  if [[ "$ENGINE" == "podman" ]]; then
+    # keep-id preserva UID/GID en Podman rootless.
+    run_args+=(--userns=keep-id)
+  fi
+
+  log "==> Ejecutando build dentro de contenedor (${ENGINE})..."
+  "$ENGINE" "${run_args[@]}" "${IMAGE_NAME}:${IMAGE_TAG}" bash -lc '
+    set -Eeuo pipefail
+    tmpdir="$(mktemp -d /tmp/plurios-build.XXXXXX)"
+    cleanup_inner() { rm -rf "$tmpdir"; }
+    trap cleanup_inner EXIT
+    cp -a /src/. "$tmpdir"/
+    cd "$tmpdir"
+    bash ./build --in-container
+    deb="$(ls -1t ./*.deb 2>/dev/null | head -n1 || true)"
+    [ -n "$deb" ] || { echo "Error: no se generó ningún .deb" >&2; exit 1; }
+    base="$(basename "$deb")"
+    tmpout="/output/.${base}.tmp.$$"
+    cp -f "$deb" "$tmpout"
+    mv -f "$tmpout" "/output/${base}"
+    echo "__DEB__${base}__"
+  ' | tee "/tmp/plurios-build-$$.log"
+
+  local deb_name
+  deb_name="$(sed -n "s/^__DEB__\(.*\)__$/\1/p" "/tmp/plurios-build-$$.log" | tail -n1)"
+  rm -f "/tmp/plurios-build-$$.log"
+  [[ -n "$deb_name" ]] || die "No se pudo determinar el paquete generado."
+  [[ -f "$SCRIPT_DIR/$deb_name" ]] || die "El paquete no apareció en la raíz del repositorio: $SCRIPT_DIR/$deb_name"
+  log "✔ Paquete generado: $SCRIPT_DIR/$deb_name"
+}
+
+# --- Parseo de argumentos (solo modo orquestador) ---
+if [[ "${1:-}" == "--in-container" ]]; then
+  IN_CONTAINER=1
+  shift
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --in-container)
+      IN_CONTAINER=1
+      shift
+      ;;
+    --engine)
+      [[ $# -ge 2 ]] || die "--engine requiere un valor (docker|podman)"
+      REQUESTED_ENGINE="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "Opción no reconocida: $1 (usa --help)"
+      ;;
+  esac
+done
+
+if [[ "$IN_CONTAINER" != "1" ]]; then
+  detect_engine
+  if ! image_exists; then
+    build_image
+  fi
+  run_in_container
+  exit 0
+fi
+
+# --- Modo contenedor: restaurar comportamiento original (sin modo estricto) ---
+set +Eeuo pipefail || true
+set +e || true
+set +u || true
+
 # Author: @FershoUno
 # Build DEB from ParrotSec/parrot-interface (browser only)
 
